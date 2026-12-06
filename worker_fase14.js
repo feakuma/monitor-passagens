@@ -439,11 +439,16 @@ var worker_fase14_default = {
         await redisCmd("SET", `ultimo_acesso:${sessao.email}`, new Date().toISOString());
         const alertas = await redisGet(`alertas:${sessao.email}`) || [];
         const result = await Promise.all(alertas.map(async (a, i) => {
-          const precoAtual = parseFloat(await redisGet(`preco:${sessao.email}:${a.id}`) || 0);
-          const historico = await redisGet(`historico:${sessao.email}:${a.id}`) || [];
-          const precoInicial = historico.length > 0 ? historico[0].preco : precoAtual;
-          const variacao = precoInicial > 0 ? parseFloat(((precoAtual - precoInicial) / precoInicial * 100).toFixed(1)) : 0;
-          return { indice: i + 1, id: a.id, origem: a.origem, destino: a.destino, dataIda: a.dataIda, dataVolta: a.dataVolta, precoAtual, precoInicial, variacao, historico: historico.slice(-60) };
+          const precoRedis = parseFloat(await redisGet(`preco:${sessao.email}:${a.id}`) || 0) || 0;
+          // Ignora pontos com preço 0/inválido (gravados quando a busca falhou)
+          const historico = (await redisGet(`historico:${sessao.email}:${a.id}`) || []).filter((h) => h && parseFloat(h.preco) > 0);
+          const ultimoValido = historico.length > 0 ? parseFloat(historico[historico.length - 1].preco) : 0;
+          // Se o preço gravado for 0, mostra o último preço válido do histórico
+          const precoAtual = precoRedis > 0 ? precoRedis : ultimoValido;
+          const semPreco = precoRedis <= 0;
+          const precoInicial = historico.length > 0 ? parseFloat(historico[0].preco) : precoAtual;
+          const variacao = precoInicial > 0 && precoAtual > 0 ? parseFloat(((precoAtual - precoInicial) / precoInicial * 100).toFixed(1)) : 0;
+          return { indice: i + 1, id: a.id, origem: a.origem, destino: a.destino, dataIda: a.dataIda, dataVolta: a.dataVolta, precoAtual, precoInicial, variacao, semPreco, historico: historico.slice(-60) };
         }));
         return json(result);
       } catch (err) {
