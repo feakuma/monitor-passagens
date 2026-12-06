@@ -117,7 +117,8 @@ function getHistoricoMU(email, alertaId) {
 }
 
 function adicionarHistoricoMU(email, alertaId, preco) {
-  const historico = getHistoricoMU(email, alertaId);
+  // Remove pontos com preço 0/inválido gravados por falhas anteriores
+  const historico = getHistoricoMU(email, alertaId).filter(h => h && parsePrecoMU(h.preco) > 0);
   historico.push({ preco, data: new Date().toISOString() });
   const recente = historico.slice(-30);
   redisSetMU(`historico:${email}:${alertaId}`, recente);
@@ -136,26 +137,83 @@ function setPrecoMU(email, alertaId, preco) {
 //  BUSCAR VOO — SerpAPI com fallback para Apify
 // ============================================================
 
-function buscarMelhorVooMU(voo) {
-  // Tenta SerpAPI primeiro
+/** Converte preço em número. Aceita 1234, "1234.5", "R$ 1.234,56", "$1,234". Retorna 0 se inválido. */
+function parsePrecoMU(valor) {
+  if (typeof valor === 'number') return isFinite(valor) && valor > 0 ? valor : 0;
+  if (valor === null || valor === undefined) return 0;
+  let s = String(valor).replace(/[^\d.,]/g, '');
+  if (!s) return 0;
+  if (s.indexOf(',') > -1 && s.indexOf('.') > -1) {
+    // o separador que aparece por último é o decimal
+    s = s.lastIndexOf(',') > s.lastIndexOf('.') ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
+  } else if (s.indexOf(',') > -1) {
+    s = /,\d{2}$/.test(s) ? s.replace(',', '.') : s.replace(/,/g, '');
+  } else if (/\.\d{3}$/.test(s)) {
+    s = s.replace(/\./g, '');   // "1.234" = mil duzentos e trinta e quatro
+  }
+  const n = parseFloat(s);
+  return isFinite(n) && n > 0 ? n : 0;
+}
+
+/** Resultado só é válido se tiver preço > 0. Nunca gravar 0 no Redis. */
+function resultadoValidoMU(resultado) {
+  return !!(resultado && isFinite(resultado.preco) && resultado.preco > 0);
+}
+
+// Estado por execução (reiniciado em monitorarPassagensMultiUser)
+var _serpSemCotaMU = false;
+var _cacheBuscasMU = {};
+
+/** Consulta a cota da SerpAPI (account.json não consome buscas). Retorna nº de buscas restantes ou null. */
+function serpBuscasRestantesMU() {
   try {
-    const resultado = buscarViaSerpAPI(voo);
-    if (resultado) return resultado;
+    const resp = UrlFetchApp.fetch('https://serpapi.com/account.json?api_key=' + SERPAPI_KEY_MU, { muteHttpExceptions: true });
+    const conta = JSON.parse(resp.getContentText());
+    if (conta.error) { Logger.log('SerpAPI account erro: ' + conta.error); return null; }
+    const restantes = conta.total_searches_left !== undefined ? conta.total_searches_left : conta.plan_searches_left;
+    return typeof restantes === 'number' ? restantes : null;
   } catch (err) {
-    Logger.log(`SerpAPI falhou (${err.toString()}) — tentando Apify...`);
+    Logger.log('Não consegui consultar a cota SerpAPI: ' + err.toString());
+    return null;
+  }
+}
+
+function buscarMelhorVooMU(voo) {
+  // Mesma rota+datas já buscada nesta execução (ex.: dois usuários com o mesmo alerta)
+  const chave = [voo.origem, voo.destino, voo.dataIda, voo.dataVolta || ''].join('|');
+  if (_cacheBuscasMU.hasOwnProperty(chave)) {
+    Logger.log(`Reusando busca desta execução: ${chave}`);
+    return _cacheBuscasMU[chave];
+  }
+
+  let resultado = null;
+
+  // Tenta SerpAPI primeiro (se ainda houver cota)
+  if (!_serpSemCotaMU) {
+    try {
+      const r = buscarViaSerpAPI(voo);
+      if (resultadoValidoMU(r)) resultado = r;
+      else if (r) Logger.log(`SerpAPI retornou preço inválido (${r.preco}) — ignorando.`);
+    } catch (err) {
+      const msg = err.toString();
+      if (/run out of searches|429/i.test(msg)) _serpSemCotaMU = true;
+      Logger.log(`SerpAPI falhou (${msg})${APIFY_KEY_MU ? ' — tentando Apify...' : ''}`);
+    }
   }
 
   // Fallback: Apify
-  if (APIFY_KEY_MU) {
+  if (!resultado && APIFY_KEY_MU) {
     try {
-      const resultado = buscarViaApify(voo);
-      if (resultado) return resultado;
+      const r = buscarViaApify(voo);
+      if (resultadoValidoMU(r)) resultado = r;
+      else if (r) Logger.log(`Apify retornou preço inválido (${r.preco}) — ignorando.`);
     } catch (err) {
       Logger.log(`Apify também falhou: ${err.toString()}`);
     }
   }
 
-  return null;
+  _cacheBuscasMU[chave] = resultado;
+  return resultado;
 }
 
 function buscarViaSerpAPI(voo) {
@@ -186,16 +244,17 @@ function buscarViaSerpAPI(voo) {
     throw new Error('SerpAPI error: ' + data.error);
   }
 
-  const todos = [...(data.best_flights || []), ...(data.other_flights || [])];
+  const todos = [...(data.best_flights || []), ...(data.other_flights || [])]
+    .filter(f => parsePrecoMU(f.price) > 0 && f.flights && f.flights.length);
   if (!todos.length) return null;
 
-  todos.sort((a, b) => a.price - b.price);
+  todos.sort((a, b) => parsePrecoMU(a.price) - parsePrecoMU(b.price));
   const melhor   = todos[0];
   const vooInfo  = melhor.flights[0];
   const insights = data.price_insights || null;
 
   return {
-    preco:        parseFloat(melhor.price),
+    preco:        parsePrecoMU(melhor.price),
     companhia:    vooInfo.airline || '—',
     numeroVoo:    vooInfo.flight_number || '—',
     partida:      vooInfo.departure_airport ? vooInfo.departure_airport.time : '—',
@@ -237,11 +296,17 @@ function buscarViaApify(voo) {
   const items = JSON.parse(resp.getContentText());
   if (!items || !items.length) return null;
 
-  items.sort((a, b) => (a.price || 999999) - (b.price || 999999));
-  const melhor = items[0];
+  const precoItem = it => parsePrecoMU(it.price !== undefined ? it.price : (it.totalPrice !== undefined ? it.totalPrice : it.priceAmount));
+  const validos = items.filter(it => precoItem(it) > 0);
+  if (!validos.length) {
+    Logger.log('Apify sem preço válido. Campos do 1º item: ' + Object.keys(items[0] || {}).join(','));
+    return null;
+  }
+  validos.sort((a, b) => precoItem(a) - precoItem(b));
+  const melhor = validos[0];
 
   return {
-    preco:        parseFloat(melhor.price || 0),
+    preco:        precoItem(melhor),
     companhia:    melhor.airline || '—',
     numeroVoo:    melhor.flightNumber || '—',
     partida:      melhor.departureTime || '—',
@@ -550,6 +615,19 @@ function monitorarPassagensMultiUser() {
   if (!usuarios.length) { Logger.log('Nenhum usuário ativo.'); return; }
   Logger.log(`Monitorando ${usuarios.length} usuário(s)...`);
 
+  // ── Estado da execução + cota SerpAPI ─────────────────────────────────────
+  _cacheBuscasMU = {};
+  _serpSemCotaMU = false;
+  const restantes = serpBuscasRestantesMU();
+  if (restantes !== null) {
+    Logger.log(`SerpAPI: ${restantes} busca(s) restante(s) no mês.`);
+    if (restantes <= 0) {
+      _serpSemCotaMU = true;
+      Logger.log('⚠️  Cota SerpAPI esgotada — preços NÃO serão atualizados pela SerpAPI nesta execução.');
+    }
+  }
+  const hojeISO = Utilities.formatDate(new Date(), 'America/Sao_Paulo', 'yyyy-MM-dd');
+
   usuarios.forEach(usuario => {
     const alertas = redisGetMU(`alertas:${usuario.email}`) || [];
     if (!alertas.length) { Logger.log(`Sem alertas para ${usuario.email}`); return; }
@@ -558,8 +636,15 @@ function monitorarPassagensMultiUser() {
 
     alertas.forEach(voo => {
       try {
+        // Não gasta busca com viagem cuja data de ida já passou
+        if (voo.dataIda && voo.dataIda < hojeISO) {
+          Logger.log(`Ida já passou (${voo.dataIda}): ${voo.origem}→${voo.destino} — pulando.`);
+          return;
+        }
+
         const resultado = buscarMelhorVooMU(voo);
-        if (!resultado) { Logger.log(`Sem resultado: ${voo.origem}→${voo.destino}`); return; }
+        // Sem preço válido: mantém o preço e o histórico anteriores (nunca grava 0)
+        if (!resultadoValidoMU(resultado)) { Logger.log(`Sem preço válido: ${voo.origem}→${voo.destino} — mantendo o anterior.`); return; }
 
         const { preco, companhia, numeroVoo, partida, chegada, escalas, nivelPreco, faixaPreco, priceHistory, fonte } = resultado;
         Logger.log(`[${usuario.nome}] ${voo.origem}→${voo.destino} R$${preco} via ${fonte}`);
@@ -567,7 +652,7 @@ function monitorarPassagensMultiUser() {
         // ── Audit: preço checado ──────────────────────────────
         auditLogMU(usuario.email, 'preco_checado', `${voo.origem}→${voo.destino} R$${preco.toFixed(2)} via ${fonte}`);
 
-        const precoAnterior = parseFloat(getPrecoMU(usuario.email, voo.id) || 0);
+        const precoAnterior = parsePrecoMU(getPrecoMU(usuario.email, voo.id));
         const historico     = adicionarHistoricoMU(usuario.email, voo.id, preco);
         const nivelStr      = traduzirNivel(nivelPreco);
 
@@ -860,4 +945,29 @@ function testeEmailAlerta() {
   );
 
   Logger.log('E-mail de teste enviado para ' + usuarioTeste.email);
+}
+
+
+// ============================================================
+//  LIMPEZA ÚNICA — remove preços 0 gravados quando a busca falhou
+//  Rode manualmente uma vez no editor do Apps Script.
+// ============================================================
+
+function limparPrecosZeradosMU() {
+  const usuarios = getUsuariosAtivos();
+  let corrigidos = 0;
+  usuarios.forEach(usuario => {
+    const alertas = redisGetMU(`alertas:${usuario.email}`) || [];
+    alertas.forEach(voo => {
+      const bruto   = getHistoricoMU(usuario.email, voo.id);
+      const limpo   = bruto.filter(h => h && parsePrecoMU(h.preco) > 0);
+      if (limpo.length !== bruto.length) redisSetMU(`historico:${usuario.email}:${voo.id}`, limpo);
+      const atual = parsePrecoMU(getPrecoMU(usuario.email, voo.id));
+      if (atual <= 0 && limpo.length) {
+        setPrecoMU(usuario.email, voo.id, parsePrecoMU(limpo[limpo.length - 1].preco));
+        corrigidos++;
+      }
+    });
+  });
+  Logger.log(`Limpeza concluída. ${corrigidos} preço(s) atual(is) restaurado(s) a partir do histórico.`);
 }
